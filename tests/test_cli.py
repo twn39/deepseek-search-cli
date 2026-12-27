@@ -11,7 +11,15 @@ from deepseek_search_cli import __version__
 from deepseek_search_cli.cli import app
 from deepseek_search_cli.client import MAX_QUERY_LENGTH, DeepSeekAPIError
 from deepseek_search_cli.config import get_config_file, load_file_config, save_file_config
-from deepseek_search_cli.models import FetchResponse, SearchResponse, SearchResult
+from deepseek_search_cli.models import (
+    FetchResponse,
+    ImageContentSegment,
+    ImageInfo,
+    ImageSearchResponse,
+    ImageSearchResult,
+    SearchResponse,
+    SearchResult,
+)
 
 runner = CliRunner()
 
@@ -650,6 +658,212 @@ class TestCLI(unittest.TestCase):
                 env_content = (cwd / ".env").read_text(encoding="utf-8")
                 self.assertIn("DEEPSEEK_BASE_URL=https://proxy.example.com", env_content)
                 self.assertNotIn("sk-global-secret", env_content)
+
+    @patch("deepseek_search_cli.cli.DeepSeekClient")
+    def test_search_min_score_and_authority_filter_before_fetch_top(self, mock_client_cls):
+        mock_instance = mock_client_cls.return_value
+        mock_instance.__enter__.return_value = mock_instance
+        mock_instance.search.return_value = SearchResponse(
+            results=[
+                SearchResult(
+                    rerank_score=1.1,
+                    title="低分结果",
+                    url="https://low.example.com",
+                    snippet="",
+                    summary="",
+                    authority=4,
+                ),
+                SearchResult(
+                    rerank_score=2.2,
+                    title="低权威结果",
+                    url="https://mid.example.com",
+                    snippet="",
+                    summary="",
+                    authority=1,
+                ),
+                SearchResult(
+                    rerank_score=2.5,
+                    title="优质权威结果",
+                    url="https://good.example.com",
+                    snippet="",
+                    summary="",
+                    authority=3,
+                ),
+            ]
+        )
+        mock_instance.fetch.return_value = FetchResponse(title="优质", content="# 仅抓取高分页面")
+
+        result = runner.invoke(
+            app,
+            [
+                "search",
+                "DeepSeek",
+                "--min-score",
+                "1.5",
+                "--min-authority",
+                "3",
+                "--fetch-top",
+                "2",
+                "--retries",
+                "0",
+                "-f",
+                "json",
+                "--api-key",
+                "sk-dummy",
+            ],
+        )
+        self.assertEqual(result.exit_code, 0, msg=result.output)
+        mock_client_cls.assert_called_once_with(
+            api_key="sk-dummy", base_url=None, timeout=30.0, max_retries=0
+        )
+        mock_instance.fetch.assert_called_once_with("https://good.example.com")
+        data = json.loads(result.stdout)
+        self.assertEqual(len(data["results"]), 1)
+        self.assertEqual(data["results"][0]["url"], "https://good.example.com")
+        self.assertEqual(data["results"][0]["content"], "# 仅抓取高分页面")
+
+    @patch("deepseek_search_cli.cli.DeepSeekClient")
+    def test_fetch_multiple_positional_urls_workers_and_retries(self, mock_client_cls):
+        mock_instance = mock_client_cls.return_value
+        mock_instance.__enter__.return_value = mock_instance
+        mock_instance.fetch_many.return_value = [
+            ("https://example.com/1", FetchResponse(title="P1", content="body1")),
+            ("https://example.com/2", FetchResponse(title="P2", content="body2")),
+        ]
+
+        result = runner.invoke(
+            app,
+            [
+                "fetch",
+                "example.com/1",
+                "example.com/2",
+                "--workers",
+                "8",
+                "--retries",
+                "1",
+                "-f",
+                "json",
+                "--api-key",
+                "sk-dummy",
+            ],
+        )
+        self.assertEqual(result.exit_code, 0, msg=result.output)
+        mock_client_cls.assert_called_once_with(
+            api_key="sk-dummy", base_url=None, timeout=30.0, max_retries=1
+        )
+        mock_instance.fetch_many.assert_called_once_with(
+            ["example.com/1", "example.com/2"], max_workers=8
+        )
+        parsed = json.loads(result.stdout)
+        self.assertEqual(len(parsed), 2)
+
+    @patch("deepseek_search_cli.cli.DeepSeekClient")
+    def test_image_search_text_to_image_all_formats(self, mock_client_cls):
+        mock_instance = mock_client_cls.return_value
+        mock_instance.__enter__.return_value = mock_instance
+        mock_instance.search_images.return_value = ImageSearchResponse(
+            type="text_to_image",
+            results=[
+                ImageSearchResult(
+                    rerank_score=2.3,
+                    title="DeepSeek [// Poster]",
+                    url="https://example.com/poster-page",
+                    snippet="短摘",
+                    summary="第一行\n第二行",
+                    image=ImageInfo(
+                        originurl="https://img.example.com/orig.png",
+                        image_alt="海报 [//alt]",
+                        url="https://temp.example.com/img/token",
+                        thumbnail_url="https://temp.example.com/thumb/token",
+                    ),
+                    content=[
+                        ImageContentSegment(type="text", text="正文 [//desc]"),
+                        ImageContentSegment(
+                            type="image",
+                            img_url="https://img.example.com/orig.png",
+                            img_alt="配图",
+                        ),
+                    ],
+                    site_name="Example [//site]",
+                    authority=3,
+                )
+            ],
+        )
+
+        for fmt in ("markdown", "json", "urls", "rich", "table"):
+            res = runner.invoke(
+                app,
+                ["image-search", "DeepSeek poster", "-C", "-f", fmt, "--api-key", "sk-dummy"],
+            )
+            self.assertEqual(res.exit_code, 0, msg=f"format={fmt}: {res.output}")
+            if fmt == "json":
+                data = json.loads(res.stdout)
+                self.assertEqual(data["type"], "text_to_image")
+                self.assertEqual(
+                    data["results"][0]["image"]["url"], "https://temp.example.com/img/token"
+                )
+            elif fmt == "urls":
+                self.assertEqual(res.stdout, "https://temp.example.com/img/token\n")
+            elif fmt == "markdown":
+                self.assertIn("https://temp.example.com/img/token", res.stdout)
+                self.assertIn("> 第一行\n> 第二行\n", res.stdout)
+
+    @patch("deepseek_search_cli.cli.DeepSeekClient")
+    def test_image_search_image_to_image_url_local_and_errors(self, mock_client_cls):
+        mock_instance = mock_client_cls.return_value
+        mock_instance.__enter__.return_value = mock_instance
+        mock_instance.search_images.return_value = ImageSearchResponse(
+            type="image_to_image", results=[]
+        )
+
+        res_url = runner.invoke(
+            app,
+            [
+                "image-search",
+                "同风格",
+                "--image",
+                "https://example.com/a.webp",
+                "--region",
+                "0.1,0.2,0.8,0.9",
+                "--api-key",
+                "sk-dummy",
+            ],
+        )
+        self.assertEqual(res_url.exit_code, 0, msg=res_url.output)
+        mock_instance.search_images.assert_called_with(
+            query="同风格",
+            image_url="https://example.com/a.webp",
+            image_path=None,
+            region={"x_min": 0.1, "y_min": 0.2, "x_max": 0.8, "y_max": 0.9},
+            count=10,
+            need_content=False,
+            ori_question=None,
+            localization=None,
+        )
+
+        res_local = runner.invoke(
+            app,
+            ["image-search", "--image", "./sample.png", "--api-key", "sk-dummy"],
+        )
+        self.assertEqual(res_local.exit_code, 0, msg=res_local.output)
+        mock_instance.search_images.assert_called_with(
+            query=None,
+            image_url=None,
+            image_path=Path("./sample.png"),
+            region=None,
+            count=10,
+            need_content=False,
+            ori_question=None,
+            localization=None,
+        )
+
+        res_missing = runner.invoke(app, ["image-search"])
+        self.assertEqual(res_missing.exit_code, 1)
+
+        res_bad_region = runner.invoke(
+            app, ["image-search", "--image", "https://example.com/a.png", "--region", "0.1,0.2"]
+        )
+        self.assertEqual(res_bad_region.exit_code, 1)
 
 
 if __name__ == "__main__":

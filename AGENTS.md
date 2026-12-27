@@ -4,10 +4,10 @@
 
 ## 1. Tech Stack & Environment
 
-- **Language & Runtime**: Python `>=3.11, <3.15` (tested on 3.11, 3.12, 3.13, 3.14).
+- **Language & Runtime**: Python `>=3.11, <3.16` (tested on 3.11, 3.12, 3.13, 3.14, 3.15).
 - **Package & Env Manager**: `uv` (build backend: `uv_build`).
-- **Core Dependencies**: `httpx>=0.28.1`, `typer>=0.27.3`, `rich>=13.0.0`.
-- **Dev Tooling**: `ruff>=0.17.3` (linter & formatter), `ty>=0.0.95` (type checker).
+- **Core Dependencies**: `httpx>=0.28.1` (locked `0.29.0`), `typer>=0.27.3` (locked `0.30.1`), `rich>=13.0.0`.
+- **Dev Tooling**: `ruff>=0.9.0` (locked `0.17.8`, linter & formatter), `ty>=0.0.1a0` (locked `1.5.0`, type checker).
 
 ---
 
@@ -17,7 +17,7 @@
 # Setup & Dependency Sync
 uv sync
 
-# Run Test Suite (25 unit tests)
+# Run Test Suite
 uv run python -m unittest discover tests -v
 
 # Code Quality & Format Checks
@@ -44,14 +44,16 @@ deepseek-search-cli/
 ├── src/deepseek_search_cli/
 │   ├── __init__.py      # Public exports: DeepSeekClient, SearchResult, etc.
 │   ├── client.py        # Network client: connection pooling, Bearer auth, retry backoff
-│   ├── models.py        # Dataclasses: SearchResult, SearchResponse, FetchResponse
+│   ├── models.py        # Dataclasses: SearchResult, SearchResponse, FetchResponse, ImageSearch*
 │   ├── query.py         # Pure function query builder: build_search_query()
 │   ├── formatters.py    # UI/Output: Markdown, Rich, Table, JSON + status_spinner (stderr)
 │   ├── config.py        # 4-tier config resolution: CLI > ENV > .env > config.json (0o600)
-│   └── cli.py           # Typer CLI commands: search, fetch, config (login/status/logout/set)
+│   ├── installer.py     # AI Agent SKILL.md installer (skills install)
+│   └── cli.py           # Typer CLI commands: search, image-search, fetch, config, skills
 ├── tests/
-│   ├── test_client.py   # Unit tests for network client, retries, and models
-│   └── test_cli.py      # Unit tests for CLI commands, stdin piping, and auth
+│   ├── test_client.py   # Unit tests for network client, retries, config, and models
+│   ├── test_cli.py      # Unit tests for CLI commands, stdin piping, and auth
+│   └── test_installer.py # Unit tests for Agent skills installer & SKILL.md sync
 ├── .codegraph/          # Auto-generated knowledge graph vault
 ├── pyproject.toml       # PEP 621 metadata & tool configs (Ruff py311, 100 line length)
 └── AGENTS.md            # Agent instructions & boundary definitions
@@ -91,8 +93,8 @@ deepseek-search-cli/
 ## 6. Definition of Done (DoD)
 
 Before declaring a task completed:
-1. [ ] Code changes adhere to Python 3.11 ~ 3.14 compatibility.
-2. [ ] `uv run python -m unittest discover tests -v` passes (all 25 tests pass).
+1. [ ] Code changes adhere to Python 3.11 ~ 3.15 compatibility.
+2. [ ] `uv run python -m unittest discover tests -v` passes (all tests pass).
 3. [ ] `uv run ruff check .` reports 0 errors.
 4. [ ] `uv run ruff format --check .` passes cleanly.
 5. [ ] `uv run ty check` reports "All checks passed!".

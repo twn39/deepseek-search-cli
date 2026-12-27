@@ -38,6 +38,11 @@ from deepseek_search_cli.formatters import (
     err_console,
     format_fetch_result_rich,
     format_fetch_results_json,
+    format_image_results_json,
+    format_image_results_markdown,
+    format_image_results_rich,
+    format_image_results_table,
+    format_image_results_urls,
     format_search_results_json,
     format_search_results_markdown,
     format_search_results_rich,
@@ -72,6 +77,17 @@ def _write_output_file(path: Path, content: str, label: str) -> None:
     except OSError as e:
         err_console.print(f"[bold red]写入文件失败:[/bold red] {escape(str(e))}")
         raise typer.Exit(code=1)
+
+
+def _parse_region_option(raw: str) -> dict[str, float]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError("region 格式应为 x_min,y_min,x_max,y_max（例如 0.15,0.10,0.85,0.90）。")
+    try:
+        x_min, y_min, x_max, y_max = (float(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError("region 坐标必须为合法浮点数（范围 0～1）。") from exc
+    return {"x_min": x_min, "y_min": y_min, "x_max": x_max, "y_max": y_max}
 
 
 class SearchFormat(StrEnum):
@@ -253,6 +269,33 @@ def search_command(
             help="请求超时时间 (秒)",
         ),
     ] = 30.0,
+    min_score: Annotated[
+        float | None,
+        typer.Option(
+            "--min-score",
+            min=0.0,
+            max=3.0,
+            help="过滤低于指定相关性评分的结果 (0.0～3.0，>=1.5 为优质结果)",
+        ),
+    ] = None,
+    min_authority: Annotated[
+        int | None,
+        typer.Option(
+            "--min-authority",
+            min=0,
+            max=4,
+            help="过滤低于指定权威度等级的结果 (0～4，>=3 为极权威)",
+        ),
+    ] = None,
+    retries: Annotated[
+        int,
+        typer.Option(
+            "--retries",
+            min=0,
+            max=5,
+            help="瞬态错误最大重试次数 (0～5)",
+        ),
+    ] = 2,
 ) -> None:
     normalized_sites: list[str] = []
     for s in site or []:
@@ -301,6 +344,7 @@ def search_command(
             api_key=api_key,
             base_url=base_url,
             timeout=timeout,
+            max_retries=retries,
         )
     except ValueError as e:
         err_console.print(f"[bold red]配置错误:[/bold red] {escape(str(e))}")
@@ -316,6 +360,14 @@ def search_command(
                     ori_question=ori_question,
                     localization=localization,
                 )
+
+            if min_score is not None or min_authority is not None:
+                response.results = [
+                    item
+                    for item in response.results
+                    if (min_score is None or item.rerank_score >= min_score)
+                    and (min_authority is None or item.authority >= min_authority)
+                ]
 
             # Auto-fetch top N results if requested
             if fetch_top > 0 and response.results:
@@ -393,14 +445,256 @@ def search_command(
 
 
 @app.command(
+    "image-search",
+    help="使用 DeepSeek 图片搜索 API 进行以文搜图或以图搜图 (POST /v1/tools/search)",
+)
+def image_search_command(
+    query: Annotated[
+        str | None,
+        typer.Argument(
+            help=f"搜索关键词（以文搜图必填；以图搜图时作为可选辅助文本，1～{MAX_QUERY_LENGTH} 字符）",
+        ),
+    ] = None,
+    image: Annotated[
+        str | None,
+        typer.Option(
+            "--image",
+            "-i",
+            help="以图搜图的查询图片（HTTP/HTTPS URL 或本地 JPEG/PNG/GIF/WebP 文件路径，<=32MiB）",
+        ),
+    ] = None,
+    region: Annotated[
+        str | None,
+        typer.Option(
+            "--region",
+            help="以图搜图裁剪区域相对坐标：x_min,y_min,x_max,y_max（取值 0～1）",
+        ),
+    ] = None,
+    count: Annotated[
+        int,
+        typer.Option(
+            "--count",
+            "-c",
+            min=1,
+            max=50,
+            help="返回结果条数 (1～50)",
+        ),
+    ] = 10,
+    need_content: Annotated[
+        bool,
+        typer.Option(
+            "--need-content",
+            "-C",
+            help="是否在返回结果中包含图文分段正文",
+        ),
+    ] = False,
+    ori_question: Annotated[
+        str | None,
+        typer.Option(
+            "--ori-question",
+            "-q",
+            help=f"触发搜索的用户原始问题 (1～{MAX_QUERY_LENGTH} 字符)",
+        ),
+    ] = None,
+    localization: Annotated[
+        str | None,
+        typer.Option(
+            "--localization",
+            "-l",
+            help="用于优先返回本地化搜索结果的 IP 地址",
+        ),
+    ] = None,
+    format_: Annotated[
+        SearchFormat,
+        typer.Option(
+            "--format",
+            "-f",
+            help="输出展示格式",
+            case_sensitive=False,
+        ),
+    ] = SearchFormat.MARKDOWN,
+    show_summary: Annotated[
+        bool,
+        typer.Option(
+            "--summary/--snippet",
+            help="在卡片和 Markdown 输出中优先展示长摘要还是短摘要",
+        ),
+    ] = True,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="将搜索结果保存到指定文件",
+        ),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            "--api-key",
+            envvar="DEEPSEEK_API_KEY",
+            help="DeepSeek API Key (也可通过环境变量 DEEPSEEK_API_KEY 配置)",
+        ),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option(
+            "--base-url",
+            envvar="DEEPSEEK_BASE_URL",
+            help=f"DeepSeek API 基础地址 (默认: {DEFAULT_BASE_URL})",
+        ),
+    ] = None,
+    timeout: Annotated[
+        float,
+        typer.Option(
+            "--timeout",
+            help="请求超时时间 (秒)",
+        ),
+    ] = 30.0,
+    min_score: Annotated[
+        float | None,
+        typer.Option(
+            "--min-score",
+            min=0.0,
+            max=3.0,
+            help="过滤低于指定相关性评分的结果 (0.0～3.0，>=1.5 为优质结果)",
+        ),
+    ] = None,
+    min_authority: Annotated[
+        int | None,
+        typer.Option(
+            "--min-authority",
+            min=0,
+            max=4,
+            help="过滤低于指定权威度等级的结果 (0～4，>=3 为极权威)",
+        ),
+    ] = None,
+    retries: Annotated[
+        int,
+        typer.Option(
+            "--retries",
+            min=0,
+            max=5,
+            help="瞬态错误最大重试次数 (0～5)",
+        ),
+    ] = 2,
+) -> None:
+    image_url: str | None = None
+    image_path: Path | None = None
+    if image is not None:
+        stripped = image.strip()
+        if not stripped:
+            err_console.print("[bold red]错误:[/bold red] --image 参数不能为空。")
+            raise typer.Exit(code=1)
+        if stripped.startswith(("http://", "https://")):
+            image_url = stripped
+        else:
+            image_path = Path(stripped)
+    elif not (query and query.strip()):
+        err_console.print(
+            "[bold red]错误:[/bold red] 请提供搜索关键词（以文搜图），或使用 --image 指定图片（以图搜图）。"
+        )
+        raise typer.Exit(code=1)
+
+    parsed_region: dict[str, float] | None = None
+    if region is not None:
+        try:
+            parsed_region = _parse_region_option(region)
+        except ValueError as e:
+            err_console.print(f"[bold red]参数错误:[/bold red] {escape(str(e))}")
+            raise typer.Exit(code=1)
+
+    try:
+        client = DeepSeekClient(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout,
+            max_retries=retries,
+        )
+    except ValueError as e:
+        err_console.print(f"[bold red]配置错误:[/bold red] {escape(str(e))}")
+        raise typer.Exit(code=1)
+
+    mode_label = "以图搜图" if image is not None else "以文搜图"
+    with client as active_client:
+        try:
+            with status_spinner(f"[cyan]正在使用 DeepSeek 进行{mode_label}...[/cyan]"):
+                response = active_client.search_images(
+                    query=query,
+                    image_url=image_url,
+                    image_path=image_path,
+                    region=parsed_region,
+                    count=count,
+                    need_content=need_content,
+                    ori_question=ori_question,
+                    localization=localization,
+                )
+        except DeepSeekAPIError as e:
+            err_console.print(
+                f"[bold red]API 请求失败 (HTTP {e.status_code}):[/bold red] {escape(e.message)}"
+            )
+            if e.error_code:
+                err_console.print(f"[dim]错误代码: {escape(str(e.error_code))}[/dim]")
+            raise typer.Exit(code=1)
+        except Exception as e:  # noqa: BLE001
+            err_console.print(f"[bold red]请求出错:[/bold red] {escape(str(e))}")
+            raise typer.Exit(code=1)
+
+    if min_score is not None or min_authority is not None:
+        response.results = [
+            item
+            for item in response.results
+            if (min_score is None or item.rerank_score >= min_score)
+            and (min_authority is None or item.authority >= min_authority)
+        ]
+
+    save_content: str | None = None
+    if format_ == SearchFormat.RICH:
+        format_image_results_rich(
+            response=response,
+            show_summary=show_summary,
+            show_content=need_content,
+        )
+    elif format_ == SearchFormat.TABLE:
+        format_image_results_table(response=response)
+    elif format_ == SearchFormat.MARKDOWN:
+        save_content = format_image_results_markdown(
+            response=response,
+            show_summary=show_summary,
+            show_content=need_content,
+        )
+        write_stdout(save_content)
+    elif format_ == SearchFormat.JSON:
+        save_content = format_image_results_json(response)
+        write_stdout(save_content)
+    elif format_ == SearchFormat.URLS:
+        save_content = format_image_results_urls(response)
+        write_stdout(save_content)
+
+    if output:
+        if save_content is None:
+            if format_ == SearchFormat.JSON:
+                save_content = format_image_results_json(response)
+            elif format_ == SearchFormat.URLS:
+                save_content = format_image_results_urls(response)
+            else:
+                save_content = format_image_results_markdown(
+                    response=response,
+                    show_summary=show_summary,
+                    show_content=need_content,
+                )
+        _write_output_file(output, save_content, label="图片搜索结果")
+
+
+@app.command(
     "fetch",
     help="使用 DeepSeek Fetch API 抓取指定网页并解析为 Markdown (POST /v1/tools/fetch)",
 )
 def fetch_command(
-    url: Annotated[
-        str | None,
+    urls: Annotated[
+        list[str] | None,
         typer.Argument(
-            help="要抓取的网页 URL (必须以 http:// 或 https:// 开头)；传入 '-' 或管道输入时将从标准输入逐行读取 URL",
+            help="要抓取的一个或多个网页 URL (可省略 https://)；传入 '-' 或管道输入时将从标准输入逐行读取 URL",
         ),
     ] = None,
     format_: Annotated[
@@ -443,21 +737,45 @@ def fetch_command(
             help="请求超时时间 (秒)",
         ),
     ] = 30.0,
+    workers: Annotated[
+        int,
+        typer.Option(
+            "--workers",
+            min=1,
+            max=25,
+            help="多 URL 并发抓取最大线程数 (1～25，默认 5)",
+        ),
+    ] = 5,
+    retries: Annotated[
+        int,
+        typer.Option(
+            "--retries",
+            min=0,
+            max=5,
+            help="瞬态错误最大重试次数 (0～5)",
+        ),
+    ] = 2,
 ) -> None:
-    # Collect target URLs (argument or stdin)
+    # Collect target URLs (positional args and/or stdin)
     target_urls: list[str] = []
-    if url and url.strip() != "-":
-        target_urls.append(url.strip())
-    else:
+    raw_urls = [u.strip() for u in (urls or []) if u.strip()]
+    read_stdin = not raw_urls or "-" in raw_urls
+    for u in raw_urls:
+        if u != "-":
+            target_urls.append(u)
+
+    if read_stdin:
         if sys.stdin.isatty():
-            err_console.print(
-                "[bold red]错误:[/bold red] 请提供要抓取的网页 URL，或通过管道传入 URL。"
-            )
-            raise typer.Exit(code=1)
-        for line in sys.stdin:
-            line_str = line.strip()
-            if line_str and not line_str.startswith("#"):
-                target_urls.append(line_str)
+            if not target_urls:
+                err_console.print(
+                    "[bold red]错误:[/bold red] 请提供要抓取的网页 URL，或通过管道传入 URL。"
+                )
+                raise typer.Exit(code=1)
+        else:
+            for line in sys.stdin:
+                line_str = line.strip()
+                if line_str and not line_str.startswith("#"):
+                    target_urls.append(line_str)
 
     if not target_urls:
         err_console.print("[bold yellow]未读取到有效的网页 URL。[/bold yellow]")
@@ -468,6 +786,7 @@ def fetch_command(
             api_key=api_key,
             base_url=base_url,
             timeout=timeout,
+            max_retries=retries,
         )
     except ValueError as e:
         err_console.print(f"[bold red]配置错误:[/bold red] {escape(str(e))}")
@@ -493,9 +812,9 @@ def fetch_command(
                 raise typer.Exit(code=1)
         else:
             with status_spinner(
-                f"[cyan]正在并发抓取 {len(target_urls)} 个网页 (最多 5 并发)...[/cyan]"
+                f"[cyan]正在并发抓取 {len(target_urls)} 个网页 (最多 {workers} 并发)...[/cyan]"
             ):
-                batch_res = active_client.fetch_many(target_urls, max_workers=5)
+                batch_res = active_client.fetch_many(target_urls, max_workers=workers)
             for orig_u, res in batch_res:
                 if isinstance(res, FetchResponse):
                     results.append((orig_u, res))

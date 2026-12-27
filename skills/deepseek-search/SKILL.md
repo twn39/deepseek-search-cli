@@ -88,20 +88,35 @@ DeepSeek Search API allows up to **10,000 Unicode characters** for both `query` 
 
 ---
 
-### 2. `deepseek-search fetch <url>`
+### 2. `deepseek-search image-search [query]`
 
-Fetch and convert any webpage into clean, LLM-optimized Markdown.
+Search images using DeepSeek's `text_to_image` and `image_to_image` APIs:
 
-- **URL Protocol Normalization**: You can omit `https://` (e.g. `deepseek-search fetch github.com/astral-sh/uv`).
-- **Pipeline Streaming (`-`)**: Pass `-` to read URLs from `stdin` line-by-line:
-  ```bash
-  cat urls.txt | deepseek-search fetch - --format raw
-  ```
-- **Concurrency**: When fetching multiple URLs, concurrent threads (up to 5 workers) fetch in parallel while strictly preserving output order.
+```bash
+# Text-to-image search
+deepseek-search image-search "DeepSeek V4 architecture diagram" --count 5
+
+# Image-to-image search (accepts HTTP(S) URL or local JPEG/PNG/GIF/WebP <= 32 MiB)
+deepseek-search image-search "similar style" --image ./sample.png --region "0.1,0.1,0.9,0.9"
+```
 
 ---
 
-### 3. Unix Pipeline Composability
+### 3. `deepseek-search fetch [url ...]`
+
+Fetch and convert one or multiple webpages into clean, LLM-optimized Markdown.
+
+- **URL Protocol Normalization**: You can omit `https://` (e.g. `deepseek-search fetch github.com/astral-sh/uv`).
+- **Multi-URL & Pipeline Streaming (`-`)**: Pass multiple URLs directly or `-` to read URLs from `stdin` line-by-line (use `--workers 1..25`, default `5`):
+  ```bash
+  deepseek-search fetch github.com deepseek.com --format raw
+  cat urls.txt | deepseek-search fetch - --format raw --workers 8
+  ```
+- **Quality Pre-Filtering on Search**: Combine `--min-score 1.5` / `--min-authority 3` with `--fetch-top` or `-f urls | fetch -` to avoid fetching low-signal pages.
+
+---
+
+### 4. Unix Pipeline Composability
 
 The CLI adheres to strict standard stream separation:
 - `stdout`: Pure payload data (Markdown text, JSON, or URL list).

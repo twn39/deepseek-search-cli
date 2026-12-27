@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import concurrent.futures
 import email.utils
 import importlib.metadata
@@ -9,6 +11,7 @@ import random
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlsplit
 
@@ -18,11 +21,12 @@ from deepseek_search_cli.config import (
     resolve_api_key,
     resolve_base_url,
 )
-from deepseek_search_cli.models import FetchResponse, SearchResponse
+from deepseek_search_cli.models import FetchResponse, ImageSearchResponse, SearchResponse
 
 MAX_QUERY_LENGTH = 10_000
 MAX_ORI_QUESTION_LENGTH = 10_000
 MAX_URL_LENGTH = 8_192
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
 
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
@@ -66,6 +70,50 @@ def _parse_retry_after(header_value: str) -> float | None:
     if retry_at.tzinfo is None:
         retry_at = retry_at.replace(tzinfo=UTC)
     return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+
+
+def _detect_image_format(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _encode_local_image(path: Path) -> str:
+    """Validate a local JPEG/PNG/GIF/WebP file (<= 32 MiB) and return standard base64."""
+    if not path.is_file():
+        raise ValueError(f"本地图片文件不存在: {path}")
+    file_size = path.stat().st_size
+    if file_size == 0:
+        raise ValueError(f"图片文件为空: {path}")
+    if file_size > MAX_IMAGE_BYTES:
+        raise ValueError(f"图片文件大小超过 32 MiB 限制（当前 {file_size} 字节）。")
+    raw = path.read_bytes()
+    if _detect_image_format(raw) is None:
+        raise ValueError("不支持的图片格式，仅支持 JPEG、PNG、GIF 和 WebP。")
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _validate_image_region(region: dict[str, float]) -> dict[str, float]:
+    allowed = {"x_min", "y_min", "x_max", "y_max"}
+    unknown = set(region) - allowed
+    if unknown:
+        raise ValueError(f"region 包含不支持的字段: {', '.join(sorted(unknown))}")
+    x_min = float(region.get("x_min", 0.0))
+    y_min = float(region.get("y_min", 0.0))
+    x_max = float(region.get("x_max", 1.0))
+    y_max = float(region.get("y_max", 1.0))
+    for name, val in (("x_min", x_min), ("y_min", y_min), ("x_max", x_max), ("y_max", y_max)):
+        if not (0.0 <= val <= 1.0):
+            raise ValueError(f"region.{name} 必须在 [0, 1] 范围内（当前值为 {val}）。")
+    if not (x_max > x_min and y_max > y_min):
+        raise ValueError("region 必须满足 x_max > x_min 且 y_max > y_min。")
+    return {"x_min": x_min, "y_min": y_min, "x_max": x_max, "y_max": y_max}
 
 
 class DeepSeekAPIError(Exception):
@@ -336,6 +384,105 @@ class DeepSeekClient:
         resp = self._post_with_retry("/v1/tools/search", json_payload=payload)
         data = self._handle_response(resp)
         return SearchResponse.from_dict(data)
+
+    def search_images(
+        self,
+        query: str | None = None,
+        *,
+        image_url: str | None = None,
+        image_path: str | Path | None = None,
+        image_base64: str | None = None,
+        region: dict[str, float] | None = None,
+        count: int = 10,
+        need_content: bool = False,
+        ori_question: str | None = None,
+        localization: str | None = None,
+    ) -> ImageSearchResponse:
+        """Search images using DeepSeek Search API (text_to_image or image_to_image)."""
+        if not (1 <= count <= 50):
+            raise ValueError(f"count 参数必须在 1 到 50 之间（当前值为 {count}）。")
+
+        image_inputs = [x is not None for x in (image_url, image_path, image_base64)]
+        if sum(image_inputs) > 1:
+            raise ValueError("image_url、image_path 与 image_base64 最多只能提供一个。")
+
+        payload: dict[str, Any] = {
+            "count": count,
+            "need_content": need_content,
+        }
+
+        if any(image_inputs):
+            payload["type"] = "image_to_image"
+            image_obj: dict[str, Any] = {}
+            if image_url is not None:
+                image_obj["url"] = normalize_url(image_url)
+            elif image_path is not None:
+                image_obj["base64"] = _encode_local_image(Path(image_path))
+            elif image_base64 is not None:
+                clean_b64 = image_base64.strip()
+                if not clean_b64:
+                    raise ValueError("image_base64 不能为空。")
+                if clean_b64.lower().startswith("data:"):
+                    raise ValueError("image_base64 必须为纯 Base64 字符串，不能包含 data: 前缀。")
+                try:
+                    decoded = base64.b64decode(clean_b64, validate=True)
+                except binascii.Error as exc:
+                    raise ValueError("image_base64 不是合法的标准 Base64 字符串。") from exc
+                if not decoded:
+                    raise ValueError("image_base64 解码后不能为空。")
+                if len(decoded) > MAX_IMAGE_BYTES:
+                    raise ValueError(
+                        f"image_base64 解码后大小超过 32 MiB 限制（当前 {len(decoded)} 字节）。"
+                    )
+                if _detect_image_format(decoded) is None:
+                    raise ValueError("不支持的图片格式，仅支持 JPEG、PNG、GIF 和 WebP。")
+                image_obj["base64"] = clean_b64
+
+            if region is not None:
+                image_obj["region"] = _validate_image_region(region)
+            payload["image"] = image_obj
+
+            if query is not None:
+                clean_query = query.strip()
+                if not clean_query:
+                    raise ValueError("辅助搜索关键词 query 若提供则不能为空白。")
+                if len(clean_query) > MAX_QUERY_LENGTH:
+                    raise ValueError(
+                        f"搜索关键词 query 长度超过 {MAX_QUERY_LENGTH} 个字符（当前 {len(clean_query)} 个字符）。"
+                    )
+                payload["query"] = clean_query
+        else:
+            if region is not None:
+                raise ValueError("region 参数仅在以图搜图时有效。")
+            clean_query = (query or "").strip()
+            if not clean_query:
+                raise ValueError(
+                    "以文搜图时搜索关键词 query 不能为空，或提供查询图片进行以图搜图。"
+                )
+            if len(clean_query) > MAX_QUERY_LENGTH:
+                raise ValueError(
+                    f"搜索关键词 query 长度超过 {MAX_QUERY_LENGTH} 个字符（当前 {len(clean_query)} 个字符）。"
+                )
+            payload["type"] = "text_to_image"
+            payload["query"] = clean_query
+
+        if ori_question is not None:
+            clean_q = ori_question.strip()
+            if clean_q:
+                if len(clean_q) > MAX_ORI_QUESTION_LENGTH:
+                    raise ValueError(
+                        f"原始问题 ori_question 长度超过 {MAX_ORI_QUESTION_LENGTH} 个字符（当前 {len(clean_q)} 个字符）。"
+                    )
+                payload["ori_question"] = clean_q
+            else:
+                payload["ori_question"] = None
+
+        if localization is not None and localization.strip():
+            payload["localization"] = localization.strip()
+
+        resp = self._post_with_retry("/v1/tools/search", json_payload=payload)
+        data = self._handle_response(resp)
+        return ImageSearchResponse.from_dict(data)
 
     def fetch(self, url: str) -> FetchResponse:
         """Fetch a webpage using DeepSeek Fetch API (POST /v1/tools/fetch).

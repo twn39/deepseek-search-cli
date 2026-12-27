@@ -11,10 +11,12 @@ from unittest.mock import patch
 import httpx
 
 from deepseek_search_cli.client import (
+    MAX_IMAGE_BYTES,
     MAX_ORI_QUESTION_LENGTH,
     MAX_QUERY_LENGTH,
     DeepSeekAPIError,
     DeepSeekClient,
+    _encode_local_image,
     _parse_retry_after,
     normalize_url,
 )
@@ -375,6 +377,132 @@ class TestDeepSeekClient(unittest.TestCase):
         )
         md = format_search_results_markdown(resp)
         self.assertIn("> 第一行摘要\n> 第二行摘要\n", md)
+
+    def test_search_images_text_to_image_mock(self):
+        mock_response_data = {
+            "type": "text_to_image",
+            "results": [
+                {
+                    "image": {
+                        "originurl": "https://img.example.com/poster.png",
+                        "image_alt": "DeepSeek 海报",
+                        "url": "https://temp.example.com/img/1",
+                        "thumbnail_url": "https://temp.example.com/thumb/1",
+                    },
+                    "rerank_score": 2.1,
+                    "title": "DeepSeek V4 海报",
+                    "url": "https://example.com/poster",
+                    "snippet": "短摘要",
+                    "summary": "长摘要",
+                    "content": [
+                        {"type": "text", "text": "正文段落"},
+                        {
+                            "type": "image",
+                            "img_url": "https://img.example.com/poster.png",
+                            "img_alt": "海报图",
+                        },
+                    ],
+                    "site_name": "Example",
+                    "authority": 3,
+                }
+            ],
+        }
+
+        def mock_transport(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            self.assertEqual(body["type"], "text_to_image")
+            self.assertEqual(body["query"], "DeepSeek 海报")
+            self.assertEqual(body["count"], 5)
+            self.assertTrue(body["need_content"])
+            self.assertNotIn("image", body)
+            return httpx.Response(200, json=mock_response_data)
+
+        transport = httpx.MockTransport(mock_transport)
+        with httpx.Client(transport=transport, base_url="https://api.deepseek.com") as http_client:
+            client = DeepSeekClient(api_key="sk-test", client=http_client)
+            res = client.search_images("DeepSeek 海报", count=5, need_content=True)
+            self.assertEqual(res.type, "text_to_image")
+            self.assertEqual(len(res.results), 1)
+            item = res.results[0]
+            self.assertEqual(item.image.url, "https://temp.example.com/img/1")
+            self.assertEqual(len(item.content), 2)
+            self.assertEqual(item.content[1].type, "image")
+            self.assertEqual(item.to_dict()["content"][1]["img_alt"], "海报图")
+
+    def test_search_images_image_to_image_url_and_region_mock(self):
+        def mock_transport(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            self.assertEqual(body["type"], "image_to_image")
+            self.assertEqual(body["query"], "同风格")
+            self.assertEqual(body["image"]["url"], "https://example.com/sample.webp")
+            self.assertEqual(
+                body["image"]["region"],
+                {"x_min": 0.1, "y_min": 0.2, "x_max": 0.8, "y_max": 0.9},
+            )
+            return httpx.Response(200, json={"type": "image_to_image", "results": []})
+
+        transport = httpx.MockTransport(mock_transport)
+        with httpx.Client(transport=transport, base_url="https://api.deepseek.com") as http_client:
+            client = DeepSeekClient(api_key="sk-test", client=http_client)
+            res = client.search_images(
+                "同风格",
+                image_url="example.com/sample.webp",
+                region={"x_min": 0.1, "y_min": 0.2, "x_max": 0.8, "y_max": 0.9},
+            )
+            self.assertEqual(res.type, "image_to_image")
+            self.assertEqual(res.results, [])
+
+    def test_search_images_local_file_and_validation(self):
+        client = DeepSeekClient(api_key="sk-test")
+        png_header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+        jpeg_header = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+        gif_header = b"GIF89a\x01\x00\x01\x00"
+        webp_header = b"RIFF\x10\x00\x00\x00WEBP"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for name, payload in (
+                ("a.png", png_header),
+                ("b.jpg", jpeg_header),
+                ("c.gif", gif_header),
+                ("d.webp", webp_header),
+            ):
+                p = root / name
+                p.write_bytes(payload)
+                self.assertTrue(_encode_local_image(p))
+
+            fake_png = root / "fake.png"
+            fake_png.write_bytes(b"not really a png file")
+            with self.assertRaises(ValueError):
+                _encode_local_image(fake_png)
+
+            with self.assertRaises(ValueError):
+                _encode_local_image(root / "missing.png")
+
+            # Reject oversized image (> 32 MiB) via stat size
+            big_png = root / "big.png"
+            big_png.write_bytes(png_header)
+            with patch("pathlib.Path.stat") as mock_stat:
+                mock_stat.return_value.st_mode = stat.S_IFREG | 0o644
+                mock_stat.return_value.st_size = MAX_IMAGE_BYTES + 1
+                with self.assertRaises(ValueError):
+                    _encode_local_image(big_png)
+
+        with self.assertRaises(ValueError):
+            client.search_images("")
+        with self.assertRaises(ValueError):
+            client.search_images(
+                "cat", region={"x_min": 0.0, "y_min": 0.0, "x_max": 1.0, "y_max": 1.0}
+            )
+        with self.assertRaises(ValueError):
+            client.search_images(image_url="https://example.com/a.png", image_base64="abc")
+        with self.assertRaises(ValueError):
+            client.search_images(image_base64="data:image/png;base64,iVBORw0KGgo=")
+        with self.assertRaises(ValueError):
+            client.search_images(
+                image_url="https://example.com/a.png",
+                region={"x_min": 0.8, "y_min": 0.0, "x_max": 0.2, "y_max": 1.0},
+            )
 
 
 if __name__ == "__main__":
