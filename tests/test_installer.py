@@ -83,6 +83,35 @@ class TestSkillsInstaller(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("无效的平台目标", result.output)
 
+    def test_install_skills_gemini_alias(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_cwd = Path(tmpdir)
+            with patch("pathlib.Path.cwd", return_value=temp_cwd):
+                result = runner.invoke(
+                    app,
+                    ["skills", "install", "--local", "--target", "gemini"],
+                )
+                self.assertEqual(result.exit_code, 0)
+                skill_file = temp_cwd / ".agents" / "skills" / "deepseek-search" / "SKILL.md"
+                self.assertTrue(skill_file.is_file())
+
+    def test_bundled_and_workspace_skill_files_are_in_sync(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        ws_skill = repo_root / "skills" / "deepseek-search" / "SKILL.md"
+        pkg_skill = (
+            repo_root
+            / "src"
+            / "deepseek_search_cli"
+            / "resources"
+            / "skills"
+            / "deepseek-search"
+            / "SKILL.md"
+        )
+        self.assertEqual(
+            ws_skill.read_text(encoding="utf-8"),
+            pkg_skill.read_text(encoding="utf-8"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

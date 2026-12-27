@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.markup import escape
 
 from deepseek_search_cli.formatters import console, err_console
 
@@ -14,6 +15,7 @@ skills_app = typer.Typer(
 )
 
 SUPPORTED_TARGETS = ("antigravity", "claude", "cursor", "codex", "crush")
+TARGET_ALIASES: dict[str, str] = {"gemini": "antigravity"}
 
 
 def _get_skill_source_path() -> Path:
@@ -102,19 +104,20 @@ def install_skills(
         skill_src = _get_skill_source_path()
         skill_content = skill_src.read_text(encoding="utf-8")
     except Exception as e:
-        err_console.print(f"[bold red]读取技能模板失败:[/bold red] {e}")
+        err_console.print(f"[bold red]读取技能模板失败:[/bold red] {escape(str(e))}")
         raise typer.Exit(code=1)
 
     # Resolve target list
     req = [x.strip().lower() for x in target.split(",") if x.strip()]
-    if "all" in req:
+    normalized_req = {TARGET_ALIASES.get(x, x) for x in req}
+    if "all" in normalized_req:
         targets = list(SUPPORTED_TARGETS)
     else:
-        targets = [t for t in SUPPORTED_TARGETS if t in req]
+        targets = [t for t in SUPPORTED_TARGETS if t in normalized_req]
 
     if not targets:
         err_console.print(
-            f"[bold red]错误:[/bold red] 无效的平台目标 '{target}'。支持选项: all, {', '.join(SUPPORTED_TARGETS)}"
+            f"[bold red]错误:[/bold red] 无效的平台目标 '{escape(target)}'。支持选项: all, {', '.join(SUPPORTED_TARGETS)}"
         )
         raise typer.Exit(code=1)
 
@@ -132,7 +135,7 @@ def install_skills(
             installed_count += 1
         except OSError as e:
             err_console.print(
-                f"  [bold red]✗[/bold red] [bold]{platform_name}[/bold] 安装失败: {e}"
+                f"  [bold red]✗[/bold red] [bold]{platform_name}[/bold] 安装失败: {escape(str(e))}"
             )
 
     if installed_count > 0:

@@ -1,16 +1,37 @@
+import email.utils
 import json
+import os
+import stat
+import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
 from deepseek_search_cli.client import (
+    MAX_ORI_QUESTION_LENGTH,
+    MAX_QUERY_LENGTH,
     DeepSeekAPIError,
     DeepSeekClient,
+    _parse_retry_after,
     normalize_url,
 )
-from deepseek_search_cli.config import clean_domain_name, resolve_blacklist
-from deepseek_search_cli.models import FetchResponse
+from deepseek_search_cli.config import (
+    add_to_blacklist,
+    clean_domain_name,
+    clear_blacklist,
+    get_config_file,
+    load_dotenv_if_exists,
+    load_file_config,
+    remove_from_blacklist,
+    resolve_blacklist,
+    save_file_config,
+    save_local_env,
+)
+from deepseek_search_cli.formatters import format_search_results_markdown
+from deepseek_search_cli.models import FetchResponse, SearchResponse, SearchResult
 
 
 class TestDeepSeekClient(unittest.TestCase):
@@ -29,8 +50,8 @@ class TestDeepSeekClient(unittest.TestCase):
     def test_search_validation_long_query(self):
         client = DeepSeekClient(api_key="sk-test")
         with self.assertRaises(ValueError) as ctx:
-            client.search("a" * 129)
-        self.assertIn("长度超过 128", str(ctx.exception))
+            client.search("a" * (MAX_QUERY_LENGTH + 1))
+        self.assertIn(f"长度超过 {MAX_QUERY_LENGTH}", str(ctx.exception))
 
     def test_search_validation_count_range(self):
         client = DeepSeekClient(api_key="sk-test")
@@ -42,7 +63,7 @@ class TestDeepSeekClient(unittest.TestCase):
     def test_search_validation_ori_question(self):
         client = DeepSeekClient(api_key="sk-test")
         with self.assertRaises(ValueError):
-            client.search("test", ori_question="q" * 129)
+            client.search("test", ori_question="q" * (MAX_ORI_QUESTION_LENGTH + 1))
 
     def test_fetch_validation(self):
         client = DeepSeekClient(api_key="sk-test")
@@ -160,6 +181,9 @@ class TestDeepSeekClient(unittest.TestCase):
         self.assertEqual(normalize_url("example.com/doc"), "https://example.com/doc")
         self.assertEqual(normalize_url("http://example.com"), "http://example.com")
         self.assertEqual(normalize_url("https://example.com"), "https://example.com")
+        self.assertEqual(normalize_url("https://example.com?q=1"), "https://example.com?q=1")
+        self.assertEqual(normalize_url("https://example.com#top"), "https://example.com#top")
+        self.assertEqual(normalize_url("http://[::1]:8080/path"), "http://[::1]:8080/path")
         with self.assertRaises(ValueError):
             normalize_url("")
         with self.assertRaises(ValueError):
@@ -168,6 +192,12 @@ class TestDeepSeekClient(unittest.TestCase):
             normalize_url("ftp://example.com")
         with self.assertRaises(ValueError):
             normalize_url("https://user:pass@example.com")
+        with self.assertRaises(ValueError):
+            normalize_url("https://exam ple.com")
+        with self.assertRaises(ValueError):
+            normalize_url("https://[not-an-ipv6]/path")
+        with self.assertRaises(ValueError):
+            normalize_url("example.com/" + "a" * 8180)
 
     def test_fetch_many_success_and_order(self):
         def mock_transport(request: httpx.Request) -> httpx.Response:
@@ -258,6 +288,93 @@ class TestDeepSeekClient(unittest.TestCase):
             res = set_default_blacklist()
             self.assertEqual(res, DEFAULT_BLACKLIST)
             mock_save.assert_called_once_with({"exclude_sites": DEFAULT_BLACKLIST})
+
+    def test_external_client_headers_not_mutated(self):
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"results": []}))
+        with httpx.Client(transport=transport, base_url="https://api.deepseek.com") as http_client:
+            self.assertNotIn("Authorization", http_client.headers)
+            client = DeepSeekClient(api_key="sk-test", client=http_client)
+            client.search("hello")
+            self.assertNotIn("Authorization", http_client.headers)
+
+    def test_parse_retry_after_http_date_and_seconds(self):
+        self.assertEqual(_parse_retry_after("1.5"), 1.5)
+        self.assertEqual(_parse_retry_after("-3"), 0.0)
+        future = datetime.now(UTC) + timedelta(seconds=5)
+        http_date = email.utils.format_datetime(future, usegmt=True)
+        parsed = _parse_retry_after(http_date)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertGreater(parsed, 0.0)
+        self.assertLessEqual(parsed, 6.0)
+        self.assertIsNone(_parse_retry_after("not-a-date"))
+
+    def test_atomic_config_permissions_and_blacklist_env_isolation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(
+                "os.environ",
+                {"XDG_CONFIG_HOME": tmpdir, "DEEPSEEK_EXCLUDE_SITES": "env-only.com"},
+            ):
+                cfg_file = get_config_file()
+                cfg_file.parent.mkdir(parents=True, exist_ok=True)
+                cfg_file.write_text('{"api_key": "sk-old"}', encoding="utf-8")
+                os.chmod(cfg_file, 0o644)
+
+                # Atomic replacement must tighten permissions back to 0o600
+                save_file_config({"base_url": "https://custom.example.com"})
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
+                # File blacklist mutations must NOT copy DEEPSEEK_EXCLUDE_SITES into config.json
+                add_to_blacklist("csdn.net")
+                self.assertEqual(load_file_config()["exclude_sites"], ["csdn.net"])
+                remove_from_blacklist("csdn.net")
+                self.assertEqual(load_file_config()["exclude_sites"], [])
+
+                clear_blacklist()
+                self.assertNotIn("exclude_sites", load_file_config())
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
+    def test_save_local_env_only_updates_provided_fields(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = Path(tmpdir)
+            with patch("pathlib.Path.cwd", return_value=cwd):
+                env_path = save_local_env(base_url="https://proxy.example.com")
+                content = env_path.read_text(encoding="utf-8")
+                self.assertIn("DEEPSEEK_BASE_URL=https://proxy.example.com", content)
+                self.assertNotIn("DEEPSEEK_API_KEY=", content)
+                self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+
+    def test_load_dotenv_export_and_matched_quotes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = Path(tmpdir)
+            (cwd / ".env").write_text(
+                'export DEEPSEEK_TEST_KEY="val-123"\nDEEPSEEK_TEST_UNMATCHED=\'abc\n',
+                encoding="utf-8",
+            )
+            with patch("pathlib.Path.cwd", return_value=cwd):
+                with patch.dict("os.environ", {}, clear=False):
+                    os.environ.pop("DEEPSEEK_TEST_KEY", None)
+                    os.environ.pop("DEEPSEEK_TEST_UNMATCHED", None)
+                    load_dotenv_if_exists()
+                    self.assertEqual(os.environ.get("DEEPSEEK_TEST_KEY"), "val-123")
+                    self.assertEqual(os.environ.get("DEEPSEEK_TEST_UNMATCHED"), "'abc")
+                    os.environ.pop("DEEPSEEK_TEST_KEY", None)
+                    os.environ.pop("DEEPSEEK_TEST_UNMATCHED", None)
+
+    def test_markdown_formatter_quotes_multiline_summary(self):
+        resp = SearchResponse(
+            results=[
+                SearchResult(
+                    rerank_score=2.0,
+                    title="Multi",
+                    url="https://example.com",
+                    snippet="",
+                    summary="第一行摘要\n第二行摘要",
+                )
+            ]
+        )
+        md = format_search_results_markdown(resp)
+        self.assertIn("> 第一行摘要\n> 第二行摘要\n", md)
 
 
 if __name__ == "__main__":

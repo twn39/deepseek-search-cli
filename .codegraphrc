@@ -3,6 +3,7 @@
   "exclude": [".venv", "dist", ".ruff_cache"],
   "output": ".codegraph",
   "languages": ["python"],
-  "cache": true
+  "cache": true,
+  "max_internal_unresolved_edges": 0
 }
 

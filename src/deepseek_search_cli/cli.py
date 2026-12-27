@@ -1,29 +1,32 @@
 from __future__ import annotations
 
-import json
+import os
 import sys
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.markup import escape
 
 from deepseek_search_cli import __version__
 from deepseek_search_cli.client import (
-    DEFAULT_BASE_URL,
+    MAX_QUERY_LENGTH,
     DeepSeekAPIError,
     DeepSeekClient,
+    normalize_url,
 )
 from deepseek_search_cli.config import (
+    DEFAULT_BASE_URL,
     DEFAULT_BLACKLIST,
     add_to_blacklist,
     clean_domain_name,
     clear_blacklist,
+    delete_file_config_key,
     get_api_key_source,
     get_config_file,
     load_file_config,
     remove_from_blacklist,
-    resolve_api_key,
     resolve_base_url,
     resolve_blacklist,
     save_file_config,
@@ -33,20 +36,19 @@ from deepseek_search_cli.config import (
 from deepseek_search_cli.formatters import (
     console,
     err_console,
-    format_fetch_result_json,
     format_fetch_result_rich,
+    format_fetch_results_json,
     format_search_results_json,
     format_search_results_markdown,
     format_search_results_rich,
     format_search_results_table,
     format_search_results_urls,
     status_spinner,
+    write_stdout,
 )
 from deepseek_search_cli.installer import install_skills, skills_app
 from deepseek_search_cli.models import FetchResponse
 from deepseek_search_cli.query import build_search_query
-
-_build_augmented_query = build_search_query
 
 app = typer.Typer(
     name="deepseek-search",
@@ -54,6 +56,22 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+
+
+def _mask_api_key(key: str) -> str:
+    return key[:7] + "..." + key[-4:] if len(key) > 12 else "***"
+
+
+def _write_output_file(path: Path, content: str, label: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        err_console.print(
+            f"\n[bold green]✓ {label}已保存至:[/bold green] {escape(str(path.resolve()))}"
+        )
+    except OSError as e:
+        err_console.print(f"[bold red]写入文件失败:[/bold red] {escape(str(e))}")
+        raise typer.Exit(code=1)
 
 
 class SearchFormat(StrEnum):
@@ -98,7 +116,9 @@ def main_callback(
 def search_command(
     query: Annotated[
         str,
-        typer.Argument(help="搜索关键词 (1～128 字符，支持 site:、-site:、lang: 等搜索语法)"),
+        typer.Argument(
+            help=f"搜索关键词 (1～{MAX_QUERY_LENGTH} 字符，支持 site:、-site:、lang: 等搜索语法)"
+        ),
     ],
     count: Annotated[
         int,
@@ -133,7 +153,7 @@ def search_command(
         typer.Option(
             "--ori-question",
             "-q",
-            help="触发搜索的用户原始问题 (1～128 字符，有助于理解搜索意图)",
+            help=f"触发搜索的用户原始问题 (1～{MAX_QUERY_LENGTH} 字符，有助于理解搜索意图)",
         ),
     ] = None,
     localization: Annotated[
@@ -234,28 +254,43 @@ def search_command(
         ),
     ] = 30.0,
 ) -> None:
-    merged_exclude = list(exclude_site or [])
-    if not no_blacklist:
-        persisted = resolve_blacklist()
-        for d in persisted:
-            if d not in merged_exclude:
-                merged_exclude.append(d)
+    normalized_sites: list[str] = []
+    for s in site or []:
+        clean_s = clean_domain_name(s)
+        if clean_s and clean_s not in normalized_sites:
+            normalized_sites.append(clean_s)
 
-    final_query = _build_augmented_query(
+    normalized_site_set = set(normalized_sites)
+    merged_exclude: list[str] = []
+    for s in exclude_site or []:
+        clean_s = clean_domain_name(s)
+        if clean_s and clean_s not in merged_exclude:
+            merged_exclude.append(clean_s)
+
+    if not no_blacklist:
+        for d in resolve_blacklist():
+            clean_d = clean_domain_name(d)
+            if clean_d and clean_d not in merged_exclude and clean_d not in normalized_site_set:
+                merged_exclude.append(clean_d)
+
+    final_query = build_search_query(
         query=query,
-        site=site,
+        site=normalized_sites or None,
         exclude_site=merged_exclude or None,
         lang=lang,
         after=after,
         before=before,
     )
 
-    if len(final_query) > 128:
+    if len(final_query) > MAX_QUERY_LENGTH:
         base_len = len(query.strip())
         ops_len = len(final_query) - base_len
+        preview = query.strip()
+        if len(preview) > 120:
+            preview = preview[:120] + "..."
         err_console.print(
-            f"[bold red]错误:[/bold red] 搜索语句总长度为 {len(final_query)} 个字符，超过 DeepSeek 128 字符上限！\n"
-            f"  • 原始关键词: {base_len} 字符 ('{query.strip()}')\n"
+            f"[bold red]错误:[/bold red] 搜索语句总长度为 {len(final_query)} 个字符，超过 DeepSeek {MAX_QUERY_LENGTH} 字符上限！\n"
+            f"  • 原始关键词: {base_len} 字符 ('{escape(preview)}')\n"
             f"  • 过滤操作符: {ops_len} 字符\n"
             f"[yellow]建议:[/yellow] 请精简关键词或减少 --site / --exclude-site 等过滤参数。"
         )
@@ -268,12 +303,12 @@ def search_command(
             timeout=timeout,
         )
     except ValueError as e:
-        err_console.print(f"[bold red]配置错误:[/bold red] {e}")
+        err_console.print(f"[bold red]配置错误:[/bold red] {escape(str(e))}")
         raise typer.Exit(code=1)
 
     with client as active_client:
         try:
-            with status_spinner(f"[cyan]正在使用 DeepSeek 搜索: '{final_query}'...[/cyan]"):
+            with status_spinner(f"[cyan]正在使用 DeepSeek 搜索: '{escape(final_query)}'...[/cyan]"):
                 response = active_client.search(
                     query=final_query,
                     count=count,
@@ -307,13 +342,13 @@ def search_command(
                                 r.content = f"(网页抓取失败: {res})"
         except DeepSeekAPIError as e:
             err_console.print(
-                f"[bold red]API 请求失败 (HTTP {e.status_code}):[/bold red] {e.message}"
+                f"[bold red]API 请求失败 (HTTP {e.status_code}):[/bold red] {escape(e.message)}"
             )
             if e.error_code:
-                err_console.print(f"[dim]错误代码: {e.error_code}[/dim]")
+                err_console.print(f"[dim]错误代码: {escape(str(e.error_code))}[/dim]")
             raise typer.Exit(code=1)
         except Exception as e:  # noqa: BLE001
-            err_console.print(f"[bold red]请求出错:[/bold red] {e}")
+            err_console.print(f"[bold red]请求出错:[/bold red] {escape(str(e))}")
             raise typer.Exit(code=1)
 
     # Render format
@@ -333,34 +368,28 @@ def search_command(
             show_summary=show_summary,
             show_content=show_full_content,
         )
-        console.print(save_content, highlight=False)
+        write_stdout(save_content)
     elif format_ == SearchFormat.JSON:
         save_content = format_search_results_json(response)
-        console.print(save_content)
+        write_stdout(save_content)
     elif format_ == SearchFormat.URLS:
         save_content = format_search_results_urls(response)
-        console.print(save_content, highlight=False)
+        write_stdout(save_content)
 
     # Save to file if requested
     if output:
-        try:
-            if save_content is None:
-                if format_ == SearchFormat.JSON:
-                    save_content = format_search_results_json(response)
-                elif format_ == SearchFormat.URLS:
-                    save_content = format_search_results_urls(response)
-                else:
-                    save_content = format_search_results_markdown(
-                        response=response,
-                        show_summary=show_summary,
-                        show_content=show_full_content,
-                    )
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(save_content, encoding="utf-8")
-            err_console.print(f"\n[bold green]✓ 结果已保存至:[/bold green] {output.resolve()}")
-        except OSError as e:
-            err_console.print(f"[bold red]写入文件失败:[/bold red] {e}")
-            raise typer.Exit(code=1)
+        if save_content is None:
+            if format_ == SearchFormat.JSON:
+                save_content = format_search_results_json(response)
+            elif format_ == SearchFormat.URLS:
+                save_content = format_search_results_urls(response)
+            else:
+                save_content = format_search_results_markdown(
+                    response=response,
+                    show_summary=show_summary,
+                    show_content=show_full_content,
+                )
+        _write_output_file(output, save_content, label="结果")
 
 
 @app.command(
@@ -441,24 +470,26 @@ def fetch_command(
             timeout=timeout,
         )
     except ValueError as e:
-        err_console.print(f"[bold red]配置错误:[/bold red] {e}")
+        err_console.print(f"[bold red]配置错误:[/bold red] {escape(str(e))}")
         raise typer.Exit(code=1)
 
     results: list[tuple[str, FetchResponse]] = []
+    failed_count = 0
     with client as active_client:
         if len(target_urls) == 1:
             u = target_urls[0]
             try:
-                with status_spinner(f"[cyan]正在抓取网页: {u}...[/cyan]"):
-                    fetch_res = active_client.fetch(url=u)
-                    results.append((u, fetch_res))
+                normalized_u = normalize_url(u)
+                with status_spinner(f"[cyan]正在抓取网页: {escape(normalized_u)}...[/cyan]"):
+                    fetch_res = active_client.fetch(url=normalized_u)
+                    results.append((normalized_u, fetch_res))
             except DeepSeekAPIError as e:
                 err_console.print(
-                    f"[bold red]API 请求失败 ({u} - HTTP {e.status_code}):[/bold red] {e.message}"
+                    f"[bold red]API 请求失败 ({escape(u)} - HTTP {e.status_code}):[/bold red] {escape(e.message)}"
                 )
                 raise typer.Exit(code=1)
             except Exception as e:  # noqa: BLE001
-                err_console.print(f"[bold red]抓取出错 ({u}):[/bold red] {e}")
+                err_console.print(f"[bold red]抓取出错 ({escape(u)}):[/bold red] {escape(str(e))}")
                 raise typer.Exit(code=1)
         else:
             with status_spinner(
@@ -469,39 +500,44 @@ def fetch_command(
                 if isinstance(res, FetchResponse):
                     results.append((orig_u, res))
                 elif isinstance(res, DeepSeekAPIError):
+                    failed_count += 1
                     err_console.print(
-                        f"[bold red]API 请求失败 ({orig_u} - HTTP {res.status_code}):[/bold red] {res.message}"
+                        f"[bold red]API 请求失败 ({escape(orig_u)} - HTTP {res.status_code}):[/bold red] {escape(res.message)}"
                     )
                 elif isinstance(res, Exception):
-                    err_console.print(f"[bold red]抓取出错 ({orig_u}):[/bold red] {res}")
+                    failed_count += 1
+                    err_console.print(
+                        f"[bold red]抓取出错 ({escape(orig_u)}):[/bold red] {escape(str(res))}"
+                    )
 
     if not results:
         err_console.print("[bold red]所有网页抓取均失败。[/bold red]")
         raise typer.Exit(code=1)
 
     # Render results
-    rendered_parts: list[str] = []
-    for u, res in results:
-        if format_ == FetchFormat.MARKDOWN:
-            format_fetch_result_rich(fetch=res, url=u)
-            rendered_parts.append(f"# {res.title or '无标题'}\n\n来源: {u}\n\n{res.content}")
-        elif format_ == FetchFormat.RAW:
-            console.print(res.content)
-            rendered_parts.append(res.content)
-        elif format_ == FetchFormat.JSON:
-            json_text = format_fetch_result_json(res, url=u)
-            console.print(json_text)
-            rendered_parts.append(json_text)
+    save_content: str
+    if format_ == FetchFormat.JSON:
+        save_content = format_fetch_results_json(results)
+        write_stdout(save_content)
+    else:
+        rendered_parts: list[str] = []
+        for u, res in results:
+            if format_ == FetchFormat.MARKDOWN:
+                format_fetch_result_rich(fetch=res, url=u)
+                rendered_parts.append(f"# {res.title or '无标题'}\n\n来源: {u}\n\n{res.content}")
+            elif format_ == FetchFormat.RAW:
+                write_stdout(res.content)
+                rendered_parts.append(res.content)
+        save_content = "\n\n---\n\n".join(rendered_parts)
 
     if output:
-        try:
-            save_content = "\n\n---\n\n".join(rendered_parts)
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(save_content, encoding="utf-8")
-            err_console.print(f"\n[bold green]✓ 抓取内容已保存至:[/bold green] {output.resolve()}")
-        except OSError as e:
-            err_console.print(f"[bold red]写入文件失败:[/bold red] {e}")
-            raise typer.Exit(code=1)
+        _write_output_file(output, save_content, label="抓取内容")
+
+    if failed_count > 0:
+        err_console.print(
+            f"[bold yellow]警告:[/bold yellow] 共 {len(target_urls)} 个网页中，{failed_count} 个抓取失败。"
+        )
+        raise typer.Exit(code=1)
 
 
 config_app = typer.Typer(
@@ -554,11 +590,11 @@ def _save_key_action(
         with status_spinner("[cyan]正在向 DeepSeek API 校验 Key 有效性...[/cyan]"):
             is_valid, msg = DeepSeekClient.verify(clean_key, effective_base)
         if not is_valid:
-            err_console.print(f"[bold red]✗ 校验失败:[/bold red] {msg}")
+            err_console.print(f"[bold red]✗ 校验失败:[/bold red] {escape(msg)}")
             if not typer.confirm("是否仍要强行保存此 Key？", default=False):
                 raise typer.Exit(code=1)
         else:
-            console.print(f"[bold green]✓[/bold green] {msg}")
+            console.print(f"[bold green]✓[/bold green] {escape(msg)}")
 
     if local:
         env_path = save_local_env(api_key=clean_key, base_url=base_url)
@@ -622,26 +658,21 @@ def config_status() -> None:
         )
         return
 
-    masked_key = current_key[:7] + "..." + current_key[-4:] if len(current_key) > 12 else "***"
+    masked_key = _mask_api_key(current_key)
     console.print(f"  • [bold]当前 API Key:[/bold] {masked_key}")
 
     with status_spinner("[cyan]正在测试与 DeepSeek API 的连通性与鉴权状态...[/cyan]"):
         is_valid, msg = DeepSeekClient.verify(current_key, current_base)
 
     if is_valid:
-        console.print(f"  • [bold]鉴权状态:[/bold] [bold green]✓ 有效 ({msg})[/bold green]")
+        console.print(f"  • [bold]鉴权状态:[/bold] [bold green]✓ 有效 ({escape(msg)})[/bold green]")
     else:
-        console.print(f"  • [bold]鉴权状态:[/bold] [bold red]✗ 异常 ({msg})[/bold red]")
+        console.print(f"  • [bold]鉴权状态:[/bold] [bold red]✗ 异常 ({escape(msg)})[/bold red]")
 
 
 @config_app.command("logout", help="清除已保存的全局 API Key 配置")
 def config_logout() -> None:
-    cfg = load_file_config()
-    if "api_key" in cfg:
-        del cfg["api_key"]
-        get_config_file().write_text(
-            json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+    if delete_file_config_key("api_key"):
         console.print("[bold green]✓ 全局配置文件中的 API Key 已清除。[/bold green]")
     else:
         console.print("[yellow]全局配置文件中未保存 API Key。[/yellow]")
@@ -671,14 +702,8 @@ def config_set(
         return
 
     if local:
-        if api_key:
-            env_file = save_local_env(api_key=api_key, base_url=base_url)
-            console.print(f"[bold green]✓ 本地 .env 已更新:[/bold green] {env_file.resolve()}")
-        elif base_url:
-            env_file = save_local_env(api_key=resolve_api_key(), base_url=base_url)
-            console.print(
-                f"[bold green]✓ 本地 .env 已更新 Base URL:[/bold green] {env_file.resolve()}"
-            )
+        env_file = save_local_env(api_key=api_key, base_url=base_url)
+        console.print(f"[bold green]✓ 本地 .env 已更新:[/bold green] {env_file.resolve()}")
     else:
         updates: dict[str, str] = {}
         if api_key is not None:
@@ -696,10 +721,7 @@ def config_show() -> None:
     current_key, source = get_api_key_source()
     current_base = resolve_base_url()
 
-    if current_key:
-        masked_key = current_key[:7] + "..." + current_key[-4:] if len(current_key) > 12 else "***"
-    else:
-        masked_key = "[red](未配置)[/red]"
+    masked_key = _mask_api_key(current_key) if current_key else "[red](未配置)[/red]"
 
     console.print("[bold cyan]DeepSeek Search CLI 配置信息：[/bold cyan]")
     console.print(f"  • [bold]全局配置文件路径:[/bold] {cfg_file.resolve()}")
@@ -718,7 +740,7 @@ def config_show() -> None:
 
 @config_app.command("path", help="显示配置文件的绝对路径")
 def config_path() -> None:
-    console.print(str(get_config_file().resolve()))
+    write_stdout(str(get_config_file().resolve()))
 
 
 blacklist_app = typer.Typer(
@@ -769,13 +791,17 @@ def blacklist_add(
             add_to_blacklist(d)
             added.append(clean_domain_name(d))
         except ValueError as e:
-            err_console.print(f"[bold red]错误:[/bold red] {e}")
+            err_console.print(f"[bold red]错误:[/bold red] {escape(str(e))}")
 
     if added:
         console.print(f"[bold green]✓ 成功将以下站点添加至黑名单:[/bold green] {', '.join(added)}")
         console.print(
             f"[dim]已保存至 {get_config_file()}，未来所有搜索将默认附加 -site 自动排除。[/dim]"
         )
+        if os.getenv("DEEPSEEK_EXCLUDE_SITES", "").strip():
+            err_console.print(
+                "[yellow]提示:[/yellow] 当前环境变量 DEEPSEEK_EXCLUDE_SITES 已设置，将优先覆盖配置文件中的黑名单。"
+            )
 
 
 @blacklist_app.command("remove", help="从黑名单中移除指定的站点域名")
@@ -785,11 +811,34 @@ def blacklist_remove(
         typer.Argument(help="要移除的站点域名 (例如 csdn.net)"),
     ],
 ) -> None:
+    file_cfg = load_file_config()
+    raw_saved = file_cfg.get("exclude_sites")
+    saved_set = (
+        {clean_domain_name(str(s)) for s in raw_saved if str(s).strip()}
+        if isinstance(raw_saved, list)
+        else set()
+    )
     removed: list[str] = []
+    missing: list[str] = []
     for d in domains:
+        clean_d = clean_domain_name(d)
         remove_from_blacklist(d)
-        removed.append(clean_domain_name(d))
-    console.print(f"[bold green]✓ 已从黑名单中移除:[/bold green] {', '.join(removed)}")
+        if clean_d in saved_set:
+            removed.append(clean_d)
+            saved_set.discard(clean_d)
+        else:
+            missing.append(clean_d)
+
+    if removed:
+        console.print(f"[bold green]✓ 已从黑名单中移除:[/bold green] {', '.join(removed)}")
+    if missing:
+        err_console.print(
+            f"[yellow]提示:[/yellow] 以下域名不在配置文件黑名单中: {', '.join(missing)}"
+        )
+    if os.getenv("DEEPSEEK_EXCLUDE_SITES", "").strip():
+        err_console.print(
+            "[yellow]提示:[/yellow] 当前环境变量 DEEPSEEK_EXCLUDE_SITES 已设置，将优先覆盖配置文件中的黑名单。"
+        )
 
 
 @blacklist_app.command("clear", help="清空所有的站点黑名单")

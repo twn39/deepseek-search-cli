@@ -2,17 +2,29 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sys
 from collections.abc import Generator
 
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
+from rich.style import Style
 from rich.table import Table
+from rich.text import Text
 
 from deepseek_search_cli.models import FetchResponse, SearchResponse
 
 console = Console()
 err_console = Console(stderr=True)
+
+
+def write_stdout(text: str) -> None:
+    """Write verbatim data payload to stdout without Rich markup parsing or line wrapping."""
+    if not text:
+        return
+    sys.stdout.write(text if text.endswith("\n") else f"{text}\n")
+    sys.stdout.flush()
 
 
 @contextlib.contextmanager
@@ -55,11 +67,11 @@ def format_search_results_rich(
             badges.append(f"[dim]权威度: {item.authority}/4[/dim]")
 
         if item.site_name:
-            badges.append(f"[magenta]站点: {item.site_name}[/magenta]")
+            badges.append(f"[magenta]站点: {escape(item.site_name)}[/magenta]")
 
         if item.date:
             clean_date = item.date.split("T")[0]
-            badges.append(f"[dim]发布日期: {clean_date}[/dim]")
+            badges.append(f"[dim]发布日期: {escape(clean_date)}[/dim]")
 
         badge_line = " | ".join(badges)
 
@@ -69,24 +81,25 @@ def format_search_results_rich(
             text_content.append(badge_line + "\n")
 
         if show_summary and item.summary:
-            text_content.append(f"[bold]摘要：[/bold]\n{item.summary}")
+            text_content.append(f"[bold]摘要：[/bold]\n{escape(item.summary)}")
         elif item.snippet:
-            text_content.append(f"[bold]短摘要：[/bold]\n{item.snippet}")
+            text_content.append(f"[bold]短摘要：[/bold]\n{escape(item.snippet)}")
 
         if show_content and item.content:
-            text_content.append(
-                f"\n[bold green]正文摘录：[/bold green]\n{item.content[:500]}..."
-                if len(item.content) > 500
-                else f"\n[bold green]正文：[/bold green]\n{item.content}"
-            )
+            excerpt = f"{item.content[:500]}..." if len(item.content) > 500 else item.content
+            label = "正文摘录：" if len(item.content) > 500 else "正文："
+            text_content.append(f"\n[bold green]{label}[/bold green]\n{escape(excerpt)}")
 
-        title_text = f"#{idx} [link={item.url}]{item.title or '无标题'}[/link]"
+        title_text = Text.assemble(
+            f"#{idx} ",
+            Text(item.title or "无标题", style=Style(link=item.url) if item.url else ""),
+        )
 
         panel = Panel(
             "\n".join(text_content),
             title=title_text,
             title_align="left",
-            subtitle=f"[dim underline]{item.url}[/dim underline]",
+            subtitle=Text(item.url, style="dim underline"),
             subtitle_align="left",
             border_style="cyan" if item.is_high_quality else "dim",
             padding=(1, 2),
@@ -120,10 +133,10 @@ def format_search_results_table(
         table.add_row(
             str(idx),
             score_str,
-            item.title or "无标题",
-            site_str,
-            date_str,
-            item.url,
+            Text(item.title or "无标题"),
+            Text(site_str),
+            Text(date_str),
+            Text(item.url),
         )
 
     console_out.print(table)
@@ -149,10 +162,10 @@ def format_search_results_markdown(
         lines.append(" - " + " | ".join(meta))
         lines.append("")
 
-        if show_summary and item.summary:
-            lines.append(f"> {item.summary}\n")
-        elif item.snippet:
-            lines.append(f"> {item.snippet}\n")
+        quote_source = item.summary if (show_summary and item.summary) else item.snippet
+        if quote_source:
+            quoted = "\n".join(f"> {line}" for line in quote_source.splitlines())
+            lines.append(f"{quoted}\n")
 
         if show_content and item.content:
             lines.append(f"### 正文内容\n\n{item.content}\n")
@@ -180,8 +193,8 @@ def format_fetch_result_rich(
     """Render fetched webpage markdown in rich terminal."""
     header = Panel(
         f"[bold green]网页抓取成功[/bold green]\n"
-        f"[bold]标题：[/bold]{fetch.title or '无标题'}\n"
-        f"[bold]来源：[/bold][underline]{url}[/underline]",
+        f"[bold]标题：[/bold]{escape(fetch.title or '无标题')}\n"
+        f"[bold]来源：[/bold][underline]{escape(url)}[/underline]",
         border_style="green",
     )
     console_out.print(header)
@@ -197,3 +210,12 @@ def format_fetch_result_json(fetch: FetchResponse, url: str) -> str:
     data = fetch.to_dict()
     data["url"] = url
     return json.dumps(data, indent=2, ensure_ascii=False)
+
+
+def format_fetch_results_json(results: list[tuple[str, FetchResponse]]) -> str:
+    """Format one or multiple fetched webpages as valid JSON."""
+    if len(results) == 1:
+        url, fetch = results[0]
+        return format_fetch_result_json(fetch, url=url)
+    items = [{**fetch.to_dict(), "url": url} for url, fetch in results]
+    return json.dumps(items, indent=2, ensure_ascii=False)

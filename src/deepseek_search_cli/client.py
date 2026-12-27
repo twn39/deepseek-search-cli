@@ -1,27 +1,33 @@
 from __future__ import annotations
 
 import concurrent.futures
+import email.utils
+import importlib.metadata
+import ipaddress
 import json
-import os
 import random
-import re
 import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any, Self
+from urllib.parse import urlsplit
 
 import httpx
 
 from deepseek_search_cli.config import (
-    DEFAULT_BASE_URL,
     resolve_api_key,
     resolve_base_url,
 )
 from deepseek_search_cli.models import FetchResponse, SearchResponse
 
+MAX_QUERY_LENGTH = 10_000
+MAX_ORI_QUESTION_LENGTH = 10_000
+MAX_URL_LENGTH = 8_192
+
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 STATUS_CODE_MESSAGES: dict[int, str] = {
-    400: "请求头或请求体不合法（例如 JSON 格式错误、参数越界或字段值无效）。",
+    400: "请求头或请求体不合法（例如 JSON 格式错误、参数越界、字段值无效或未通过内容安全审核）。",
     401: "API Key 缺失或无效，请检查 DEEPSEEK_API_KEY 是否正确。",
     402: "账号余额不足，请前往 DeepSeek 控制台充值后重试。",
     403: "Fetch 请求被目标站点或系统安全策略拒绝。",
@@ -30,8 +36,36 @@ STATUS_CODE_MESSAGES: dict[int, str] = {
     413: "请求体超过大小限制。",
     429: "超过 QPS 限制（Search 限制 100 QPS，Fetch 限制 25 QPS 或目标域名限速），请降低并发稍后重试。",
     500: "DeepSeek 服务器内部错误，请稍后重试。",
+    503: "DeepSeek 服务暂时繁忙，请稍后重试。",
     504: "下游请求超时，请稍后重试。",
 }
+
+
+def _get_user_agent() -> str:
+    try:
+        pkg_version = importlib.metadata.version("deepseek-search-cli")
+    except importlib.metadata.PackageNotFoundError:
+        pkg_version = "dev"
+    return f"deepseek-search-cli/{pkg_version}"
+
+
+def _parse_retry_after(header_value: str) -> float | None:
+    """Parse RFC 9110 Retry-After header (delta-seconds or HTTP-date)."""
+    raw = header_value.strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        return max(0.0, seconds)
+    except ValueError:
+        pass
+    try:
+        retry_at = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 class DeepSeekAPIError(Exception):
@@ -56,20 +90,46 @@ def normalize_url(url: str) -> str:
     """Normalize and validate a URL for DeepSeek Fetch API.
 
     - Strips leading/trailing whitespace.
-    - Prepends 'https://' if the URL scheme is omitted (e.g. 'github.com/foo' -> 'https://github.com/foo').
+    - Prepends 'https://' only when no scheme delimiter ('://') is present.
     - Enforces length limit (<= 8192 chars) and HTTP/HTTPS host validity without user/password.
     """
     clean_url = url.strip()
     if not clean_url:
         raise ValueError("抓取网页 url 不能为空。")
-    if len(clean_url) > 8192:
-        raise ValueError(f"url 长度超过 8192 个字符（当前 {len(clean_url)} 个字符）。")
+    if any(ch.isspace() or ord(ch) < 32 for ch in clean_url):
+        raise ValueError("url 不能包含空白字符或控制字符。")
 
-    if not clean_url.startswith(("http://", "https://")):
+    if "://" not in clean_url:
         clean_url = f"https://{clean_url}"
 
-    if not re.match(r"^https?://([^/@:]+)(:\d+)?(/.*)?$", clean_url):
+    if len(clean_url) > MAX_URL_LENGTH:
+        raise ValueError(f"url 长度超过 {MAX_URL_LENGTH} 个字符（当前 {len(clean_url)} 个字符）。")
+
+    try:
+        parsed = urlsplit(clean_url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            "url 必须为含 host 的合法 HTTP/HTTPS URL，且不能包含用户名或密码。"
+        ) from exc
+
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
         raise ValueError("url 必须为含 host 的合法 HTTP/HTTPS URL，且不能包含用户名或密码。")
+
+    # Defend against non-IPv6 bracketed hosts across Python 3.11 patch levels (CVE-2024-11168).
+    if "[" in parsed.netloc or "]" in parsed.netloc:
+        try:
+            ip = ipaddress.ip_address(parsed.hostname)
+        except ValueError as exc:
+            raise ValueError("url 中的方括号主机名必须为合法的 IPv6 地址。") from exc
+        if not isinstance(ip, ipaddress.IPv6Address):
+            raise ValueError("url 中的方括号主机名必须为合法的 IPv6 地址。")
 
     return clean_url
 
@@ -95,40 +155,43 @@ class DeepSeekClient:
                 "DeepSeek API Key 未提供。请设置环境变量 DEEPSEEK_API_KEY、使用 --api-key 参数，或运行 'deepseek-search config set --api-key <key>' 保存配置。"
             )
 
-        headers = {
+        self._default_headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
-            "User-Agent": "deepseek-search-cli/1.0.1",
+            "User-Agent": _get_user_agent(),
         }
 
         if client is not None:
             self._client = client
-            for k, v in headers.items():
-                if k not in self._client.headers:
-                    self._client.headers[k] = v
         else:
             self._client = httpx.Client(
                 base_url=self.base_url,
-                headers=headers,
+                headers=self._default_headers,
                 timeout=self.timeout,
             )
         self._owns_client = client is None
 
     @staticmethod
     def verify(api_key: str, base_url: str | None = None) -> tuple[bool, str]:
-        """Verify if the API key is valid by sending a test request."""
+        """Verify if the API key is valid using a zero-billing probe query."""
         clean_key = api_key.strip()
         if not clean_key:
             return False, "API Key 为空。"
-        target_url = (base_url or os.getenv("DEEPSEEK_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
+        target_url = resolve_base_url(base_url)
         headers = {
             "Authorization": f"Bearer {clean_key}",
             "Content-Type": "application/json",
-            "User-Agent": "deepseek-search-cli/1.0.1",
+            "User-Agent": _get_user_agent(),
+        }
+        # DeepSeek Search only bills HTTP 200 responses with non-empty results;
+        # .invalid is reserved by RFC 2606 and yields an empty result set.
+        probe_payload = {
+            "query": '"__deepseek_cli_auth_probe__" site:invalid.invalid',
+            "count": 1,
         }
         try:
             with httpx.Client(base_url=target_url, headers=headers, timeout=10.0) as client:
-                resp = client.post("/v1/tools/search", json={"query": "ping", "count": 1})
+                resp = client.post("/v1/tools/search", json=probe_payload)
                 if resp.status_code == 200:
                     return True, "API Key 校验成功，凭证有效！"
                 elif resp.status_code == 402:
@@ -157,11 +220,16 @@ class DeepSeekClient:
 
     def _post_with_retry(self, path: str, json_payload: dict[str, Any]) -> httpx.Response:
         """Send POST request with lightweight exponential backoff for transient idempotent errors."""
+        req_headers = (
+            None
+            if self._owns_client
+            else {k: v for k, v in self._default_headers.items() if k not in self._client.headers}
+        )
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             resp: httpx.Response | None = None
             try:
-                resp = self._client.post(path, json=json_payload)
+                resp = self._client.post(path, json=json_payload, headers=req_headers)
                 if resp.status_code not in RETRYABLE_STATUS_CODES or attempt == self.max_retries:
                     return resp
             except (httpx.TimeoutException, httpx.NetworkError) as e:
@@ -174,10 +242,9 @@ class DeepSeekClient:
             if resp is not None and resp.status_code == 429:
                 retry_after = resp.headers.get("retry-after")
                 if retry_after:
-                    try:
-                        backoff = max(float(retry_after), backoff)
-                    except ValueError:
-                        pass
+                    parsed_delay = _parse_retry_after(retry_after)
+                    if parsed_delay is not None:
+                        backoff = max(parsed_delay, backoff)
             time.sleep(backoff)
 
         if last_exc:
@@ -231,18 +298,18 @@ class DeepSeekClient:
         """Search web using DeepSeek Search API (POST /v1/tools/search).
 
         Args:
-            query: 搜索词，1～128 个字符，支持高级搜索语法
+            query: 搜索词，1～10000 个 Unicode 字符，支持高级搜索语法
             count: 返回结果条数 (1～50，默认 10)
             need_content: 是否在 content 中返回网页正文 (默认 False)
-            ori_question: 触发搜索的用户原始问题 (1～128 个字符)
+            ori_question: 触发搜索的用户原始问题 (1～10000 个字符)
             localization: 本地化搜索 IP 地址
         """
         clean_query = query.strip()
         if not clean_query:
             raise ValueError("搜索关键词 query 不能为空或全为空白。")
-        if len(clean_query) > 128:
+        if len(clean_query) > MAX_QUERY_LENGTH:
             raise ValueError(
-                f"搜索关键词 query 长度超过 128 个字符（当前 {len(clean_query)} 个字符）。"
+                f"搜索关键词 query 长度超过 {MAX_QUERY_LENGTH} 个字符（当前 {len(clean_query)} 个字符）。"
             )
         if not (1 <= count <= 50):
             raise ValueError(f"count 参数必须在 1 到 50 之间（当前值为 {count}）。")
@@ -255,9 +322,9 @@ class DeepSeekClient:
         if ori_question is not None:
             clean_q = ori_question.strip()
             if clean_q:
-                if len(clean_q) > 128:
+                if len(clean_q) > MAX_ORI_QUESTION_LENGTH:
                     raise ValueError(
-                        f"原始问题 ori_question 长度超过 128 个字符（当前 {len(clean_q)} 个字符）。"
+                        f"原始问题 ori_question 长度超过 {MAX_ORI_QUESTION_LENGTH} 个字符（当前 {len(clean_q)} 个字符）。"
                     )
                 payload["ori_question"] = clean_q
             else:
@@ -308,8 +375,9 @@ class DeepSeekClient:
         def _worker(idx: int, target_url: str) -> None:
             clean = target_url.strip()
             try:
-                res = self.fetch(clean)
-                results[idx] = (normalize_url(clean), res)
+                normalized = normalize_url(clean)
+                res = self.fetch(normalized)
+                results[idx] = (normalized, res)
             except Exception as exc:  # noqa: BLE001
                 results[idx] = (clean, exc)
 

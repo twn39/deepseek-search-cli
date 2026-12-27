@@ -1,13 +1,16 @@
 import json
+import stat
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from typer.testing import CliRunner
 
 from deepseek_search_cli import __version__
 from deepseek_search_cli.cli import app
+from deepseek_search_cli.client import MAX_QUERY_LENGTH, DeepSeekAPIError
+from deepseek_search_cli.config import get_config_file, load_file_config, save_file_config
 from deepseek_search_cli.models import FetchResponse, SearchResponse, SearchResult
 
 runner = CliRunner()
@@ -308,14 +311,13 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(result.exit_code, 0)
         mock_save_local.assert_called_once_with(api_key="sk-local789", base_url=None)
 
-    @patch("deepseek_search_cli.cli.load_file_config", return_value={"api_key": "sk-del"})
-    @patch("deepseek_search_cli.cli.get_config_file")
-    def test_config_logout(self, mock_get_cfg, mock_load):
-        mock_file = MagicMock()
-        mock_get_cfg.return_value = mock_file
+    def test_config_logout(self):
+        save_file_config({"api_key": "sk-del", "base_url": "https://api.deepseek.com"})
         result = runner.invoke(app, ["config", "logout"])
         self.assertEqual(result.exit_code, 0)
         self.assertIn("已清除", result.output)
+        self.assertNotIn("api_key", load_file_config())
+        self.assertEqual(stat.S_IMODE(get_config_file().stat().st_mode), 0o600)
 
     @patch("deepseek_search_cli.cli.DeepSeekClient")
     def test_search_command_urls_format(self, mock_client_cls):
@@ -353,13 +355,13 @@ class TestCLI(unittest.TestCase):
             app,
             [
                 "search",
-                "a" * 120,
+                "a" * (MAX_QUERY_LENGTH - 5),
                 "--site",
                 "very-long-domain-name-that-definitely-exceeds-the-limit.com",
             ],
         )
         self.assertEqual(result.exit_code, 1)
-        self.assertIn("超过 DeepSeek 128 字符上限", result.output)
+        self.assertIn(f"超过 DeepSeek {MAX_QUERY_LENGTH} 字符上限", result.output)
 
     @patch("deepseek_search_cli.cli.DeepSeekClient")
     def test_search_with_fetch_top_multi(self, mock_client_cls):
@@ -467,6 +469,187 @@ class TestCLI(unittest.TestCase):
             res_default = runner.invoke(app, ["config", "blacklist", "default"])
             self.assertEqual(res_default.exit_code, 0)
             self.assertIn("成功应用推荐默认黑名单", res_default.output)
+
+    @patch("deepseek_search_cli.cli.DeepSeekClient")
+    def test_search_markup_like_content_and_long_lines_all_formats(self, mock_client_cls):
+        mock_instance = mock_client_cls.return_value
+        mock_instance.__enter__.return_value = mock_instance
+        long_url = (
+            "https://chromium.googlesource.com/external/gitlab.com/wg1/jpeg-xl/+/"
+            "e4aac15c5edeb866483b53bfb5b1b534f1814dbe/lib/jxl/decode.cc#12345"
+        )
+        tricky_title = "// Copyright (c) [// the JPEG XL Project Authors] [/closing]"
+        tricky_body = (
+            "Code sample: [// Copyright (c) the JPEG XL Project Authors] and "
+            "a_very_long_unbroken_token_" + "x" * 110 + " [/unmatched]"
+        )
+        mock_instance.search.return_value = SearchResponse(
+            results=[
+                SearchResult(
+                    rerank_score=1.72,
+                    title=tricky_title,
+                    url=long_url,
+                    snippet=tricky_body,
+                    summary=tricky_body,
+                    content=tricky_body,
+                    site_name="GitHub [//src]",
+                    authority=3,
+                )
+            ]
+        )
+
+        # 1. Markdown: must not raise Rich MarkupError or wrap long URLs
+        res_md = runner.invoke(
+            app, ["search", "libjxl", "-C", "-f", "markdown", "--api-key", "sk-dummy"]
+        )
+        self.assertEqual(res_md.exit_code, 0, msg=res_md.output)
+        self.assertIn(f"[{tricky_title}]({long_url})", res_md.stdout)
+        self.assertIn(tricky_body, res_md.stdout)
+
+        # 2. JSON: must remain strictly valid JSON without 80-col line-wrap breaks
+        res_json = runner.invoke(
+            app, ["search", "libjxl", "-C", "-f", "json", "--api-key", "sk-dummy"]
+        )
+        self.assertEqual(res_json.exit_code, 0, msg=res_json.output)
+        parsed = json.loads(res_json.stdout)
+        self.assertEqual(parsed["results"][0]["url"], long_url)
+        self.assertEqual(parsed["results"][0]["content"], tricky_body)
+
+        # 3. URLs: long URL (>80 chars) must stay on a single line for Unix piping
+        res_urls = runner.invoke(app, ["search", "libjxl", "-f", "urls", "--api-key", "sk-dummy"])
+        self.assertEqual(res_urls.exit_code, 0, msg=res_urls.output)
+        self.assertEqual(res_urls.stdout, f"{long_url}\n")
+
+        # 4. Rich & Table: must escape untrusted text and never raise MarkupError
+        res_rich = runner.invoke(
+            app, ["search", "libjxl", "-C", "-f", "rich", "--api-key", "sk-dummy"]
+        )
+        self.assertEqual(res_rich.exit_code, 0, msg=res_rich.output)
+
+        res_table = runner.invoke(app, ["search", "libjxl", "-f", "table", "--api-key", "sk-dummy"])
+        self.assertEqual(res_table.exit_code, 0, msg=res_table.output)
+
+    @patch("deepseek_search_cli.cli.DeepSeekClient")
+    def test_fetch_markup_like_content_raw_json_markdown(self, mock_client_cls):
+        mock_instance = mock_client_cls.return_value
+        mock_instance.__enter__.return_value = mock_instance
+        tricky_content = "[// Copyright (c) Authors]\n" + "long_line_" + "y" * 120
+        mock_instance.fetch.return_value = FetchResponse(
+            title="[// Title With Brackets]",
+            content=tricky_content,
+        )
+        mock_instance.fetch_many.return_value = [
+            ("https://example.com/a", FetchResponse(title="[// A]", content=tricky_content)),
+            ("https://example.com/b", FetchResponse(title="[// B]", content="ok")),
+        ]
+
+        res_raw = runner.invoke(
+            app, ["fetch", "https://example.com/a", "-f", "raw", "--api-key", "sk-dummy"]
+        )
+        self.assertEqual(res_raw.exit_code, 0, msg=res_raw.output)
+        self.assertEqual(res_raw.stdout, f"{tricky_content}\n")
+
+        res_json_single = runner.invoke(
+            app, ["fetch", "https://example.com/a", "-f", "json", "--api-key", "sk-dummy"]
+        )
+        self.assertEqual(res_json_single.exit_code, 0, msg=res_json_single.output)
+        single_data = json.loads(res_json_single.stdout)
+        self.assertEqual(single_data["content"], tricky_content)
+
+        res_json_multi = runner.invoke(
+            app,
+            ["fetch", "-", "-f", "json", "--api-key", "sk-dummy"],
+            input="https://example.com/a\nhttps://example.com/b\n",
+        )
+        self.assertEqual(res_json_multi.exit_code, 0, msg=res_json_multi.output)
+        multi_data = json.loads(res_json_multi.stdout)
+        self.assertEqual(len(multi_data), 2)
+        self.assertEqual(multi_data[0]["content"], tricky_content)
+
+        res_md = runner.invoke(
+            app, ["fetch", "https://example.com/a", "-f", "markdown", "--api-key", "sk-dummy"]
+        )
+        self.assertEqual(res_md.exit_code, 0, msg=res_md.output)
+
+    def test_search_query_too_long_with_brackets(self):
+        result = runner.invoke(
+            app,
+            ["search", "[// " + "a" * (MAX_QUERY_LENGTH + 5) + "]"],
+        )
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn(f"超过 DeepSeek {MAX_QUERY_LENGTH} 字符上限", result.output)
+
+    @patch("deepseek_search_cli.cli.resolve_blacklist", return_value=["csdn.net", "spam.com"])
+    @patch("deepseek_search_cli.cli.DeepSeekClient")
+    def test_search_explicit_site_overrides_blacklist_and_deduplicates(
+        self, mock_client_cls, mock_resolve_bl
+    ):
+        mock_instance = mock_client_cls.return_value
+        mock_instance.__enter__.return_value = mock_instance
+        mock_instance.search.return_value = SearchResponse(results=[])
+
+        result = runner.invoke(
+            app,
+            [
+                "search",
+                "Python",
+                "--site",
+                "https://CSDN.net/article",
+                "--site",
+                "csdn.net",
+                "--exclude-site",
+                "SPAM.COM",
+                "--api-key",
+                "sk-dummy",
+            ],
+        )
+        self.assertEqual(result.exit_code, 0)
+        mock_instance.search.assert_called_once_with(
+            query="Python site:csdn.net -site:spam.com",
+            count=10,
+            need_content=False,
+            ori_question=None,
+            localization=None,
+        )
+
+    @patch("deepseek_search_cli.cli.DeepSeekClient")
+    def test_fetch_single_normalizes_url_and_batch_partial_failure_exits_nonzero(
+        self, mock_client_cls
+    ):
+        mock_instance = mock_client_cls.return_value
+        mock_instance.__enter__.return_value = mock_instance
+        mock_instance.fetch.return_value = FetchResponse(title="OK", content="hello")
+
+        res_single = runner.invoke(
+            app, ["fetch", "example.com/page", "-f", "json", "--api-key", "sk-dummy"]
+        )
+        self.assertEqual(res_single.exit_code, 0)
+        self.assertEqual(json.loads(res_single.stdout)["url"], "https://example.com/page")
+
+        mock_instance.fetch_many.return_value = [
+            ("https://example.com/ok", FetchResponse(title="OK", content="ok-body")),
+            ("https://example.com/bad", DeepSeekAPIError(404, "Not found")),
+        ]
+        res_partial = runner.invoke(
+            app,
+            ["fetch", "-", "-f", "raw", "--api-key", "sk-dummy"],
+            input="https://example.com/ok\nhttps://example.com/bad\n",
+        )
+        self.assertEqual(res_partial.exit_code, 1)
+        self.assertIn("ok-body", res_partial.stdout)
+
+    def test_config_set_local_base_url_does_not_leak_global_key(self):
+        save_file_config({"api_key": "sk-global-secret"})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cwd = Path(tmpdir)
+            with patch("pathlib.Path.cwd", return_value=cwd):
+                result = runner.invoke(
+                    app, ["config", "set", "--local", "--base-url", "https://proxy.example.com"]
+                )
+                self.assertEqual(result.exit_code, 0)
+                env_content = (cwd / ".env").read_text(encoding="utf-8")
+                self.assertIn("DEEPSEEK_BASE_URL=https://proxy.example.com", env_content)
+                self.assertNotIn("sk-global-secret", env_content)
 
 
 if __name__ == "__main__":
