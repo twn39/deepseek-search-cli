@@ -20,6 +20,25 @@ It provides real-time web search with rerank scores (`>= 1.5` is high quality) a
 
 ---
 
+## 📦 Prerequisites & Installation Check
+
+Before running any command, check whether `deepseek-search` (`deepseek-search-cli`) is already installed:
+
+```bash
+command -v deepseek-search >/dev/null 2>&1 || command -v ds-search >/dev/null 2>&1
+```
+
+If it is **not** installed, install it first:
+
+```bash
+uv tool install deepseek-search-cli
+
+# 或使用 pip 安装
+pip install deepseek-search-cli
+```
+
+---
+
 ## ⚡ Quick Start for AI Agents
 
 Run via CLI directly:
